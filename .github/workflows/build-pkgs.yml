@@ -345,6 +345,10 @@ jobs:
           CONFIG_ALL_NONSHARED=n
           CONFIG_AUTOREMOVE=n
           CONFIG_SDK=n
+          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+          # CONFIG_TARGET_ROOTFS_SQUASHFS is not set
+          # CONFIG_TARGET_ROOTFS_TARGZ is not set
+          # CONFIG_TARGET_IMAGES_GZIP is not set
           CONFIG_SIGNED_PACKAGES=n
           # CONFIG_RUBY_ENABLE_YJIT is not set
           CONFIG_PACKAGE_xz-utils=y
@@ -500,7 +504,34 @@ jobs:
           set -euo pipefail
           cd /workdir/sdk
 
-          make target/linux/compile -j"$(nproc)" || make target/linux/compile -j1 V=s
+          # 仅解压并安装 UAPI 头文件（供 iproute2/iptables 等用户态包编译），不编译内核/kmod/固件
+          make target/linux/prepare -j"$(nproc)" || make target/linux/prepare -j1 V=s
+          LINUX_DIR="$(find build_dir/target-*/linux-* -maxdepth 1 -type d -name 'linux-*' | head -n 1 || true)"
+          if [ -n "$LINUX_DIR" ]; then
+            if [ ! -f "$LINUX_DIR/.config" ]; then
+              make -C "$LINUX_DIR" ARCH=arm64 defconfig >/dev/null 2>&1 || touch "$LINUX_DIR/.config"
+            fi
+            if [ ! -d "$LINUX_DIR/user_headers/include" ]; then
+              make -C "$LINUX_DIR" ARCH=arm64 INSTALL_HDR_PATH="$LINUX_DIR/user_headers" headers_install >/dev/null
+            fi
+          fi
+
+          # 清理 tmp/.packagedeps 中的 kernel/* 与 firmware/* 编译依赖，避免运行时 kmod 依赖触发整套内核编译
+          python3 - <<'PY_STRIP_KDEPS'
+          import pathlib, re
+          p = pathlib.Path("tmp/.packagedeps")
+          if p.exists():
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              txt = re.sub(r'\$\(if\s+[^,]+,\s*\$\(curdir\)/(?:kernel|firmware)/[^)\s]+/compile\s*\)', '', txt)
+              txt = re.sub(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', '', txt)
+              p.write_text(txt, encoding="utf-8")
+              leftover = re.findall(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', txt)
+              print(f"Stripped kernel/firmware deps from tmp/.packagedeps (leftover={len(leftover)})")
+          PY_STRIP_KDEPS
+          touch tmp/.packagedeps
+
+          # 先暂存用户态基础库并确保 apk/host 签名键就绪
+          make package/libs/toolchain/compile -j"$(nproc)" || make package/libs/toolchain/compile -j1 V=s
 
           TARGETS=(
             package/custom/luci-theme-vantage
