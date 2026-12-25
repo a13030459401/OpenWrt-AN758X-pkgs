@@ -19,6 +19,8 @@ on:
 env:
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  OP237_REPO: https://github.com/padavanonly/immortalwrt-mt798x-6.6.git
+  OP237_COMMIT: ec9ef10efc65da1e6d1de4e2c043c0e13d08eed8
 
 concurrency:
   group: an758x-pkgs-build
@@ -30,22 +32,10 @@ jobs:
     permissions:
       contents: read
     outputs:
-      formats: ${{ steps.matrix.outputs.formats }}
       should_build: ${{ steps.upstream.outputs.should_build }}
       upstream_fp: ${{ steps.upstream.outputs.upstream_fp }}
       upstream_summary: ${{ steps.upstream.outputs.upstream_summary }}
     steps:
-      - name: Resolve Format Matrix
-        id: matrix
-        run: |
-          FMT="${{ inputs.formats || 'both' }}"
-          case "$FMT" in
-            both) echo 'formats=["apk","ipk"]' >> "$GITHUB_OUTPUT" ;;
-            apk)  echo 'formats=["apk"]' >> "$GITHUB_OUTPUT" ;;
-            ipk)  echo 'formats=["ipk"]' >> "$GITHUB_OUTPUT" ;;
-            *)    echo "::error::不支持的 formats: $FMT"; exit 1 ;;
-          esac
-
       - name: Check Upstream Plugin Updates
         id: upstream
         env:
@@ -76,10 +66,10 @@ jobs:
           SHA_OC="$(fetch_sha https://github.com/vernesong/OpenClash.git master)"
           SHA_SELF="${GITHUB_SHA}"
 
-          FP_RAW="$(printf 'self=%s\nvantage=%s\nistore=%s\npasswall=%s\npasswall2=%s\nopenclash=%s\n' \
-            "$SHA_SELF" "$SHA_VANTAGE" "$SHA_ISTORE" "$SHA_PW" "$SHA_PW2" "$SHA_OC")"
+          FP_RAW="$(printf 'self=%s\nop237=%s\nvantage=%s\nistore=%s\npasswall=%s\npasswall2=%s\nopenclash=%s\n' \
+            "$SHA_SELF" "$OP237_COMMIT" "$SHA_VANTAGE" "$SHA_ISTORE" "$SHA_PW" "$SHA_PW2" "$SHA_OC")"
           UPSTREAM_FP="$(printf '%s\n' "$FP_RAW" | sha256sum | cut -c1-16)"
-          UPSTREAM_SUMMARY="self=${SHA_SELF:0:8} vantage=${SHA_VANTAGE:0:8} istore=${SHA_ISTORE:0:8} pw=${SHA_PW:0:8} pw2=${SHA_PW2:0:8} oc=${SHA_OC:0:8}"
+          UPSTREAM_SUMMARY="self=${SHA_SELF:0:8} op237=${OP237_COMMIT:0:8} vantage=${SHA_VANTAGE:0:8} istore=${SHA_ISTORE:0:8} pw=${SHA_PW:0:8} pw2=${SHA_PW2:0:8} oc=${SHA_OC:0:8}"
 
           echo "当前插件快照: ${UPSTREAM_SUMMARY}"
           echo "当前指纹: ${UPSTREAM_FP}"
@@ -105,12 +95,18 @@ jobs:
 
   build:
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
-    runs-on: ubuntu-24.04
+    if: needs.prepare.outputs.should_build == 'true' && ((inputs.formats || 'both') == 'both' || (inputs.formats || 'both') == matrix.format)
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
-        format: ${{ fromJSON(needs.prepare.outputs.formats) }}
+        include:
+          - format: apk
+            runner: ubuntu-24.04
+          - format: ipk
+            runner: ubuntu-22.04
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
@@ -123,44 +119,56 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses5-dev libssl-dev python3-setuptools python3-pyelftools \
-            rsync swig unzip zlib1g-dev file wget zstd xz-utils jq curl dos2unix libelf-dev
+            libpython3-dev rsync swig unzip zlib1g-dev file wget zstd xz-utils jq curl \
+            dos2unix libelf-dev device-tree-compiler libgmp3-dev libmpc-dev libfuse-dev upx-ucl ccache
 
-      - name: Download & Extract ImmortalWrt SDK (${{ matrix.format }})
+      - name: Prepare Build Tree (${{ matrix.format }})
         env:
           FMT: ${{ matrix.format }}
         run: |
           set -euo pipefail
           sudo mkdir -p /workdir/sdk /workdir/out
           sudo chown -R "$(id -u):$(id -g)" /workdir
-          if [ "$FMT" = "apk" ]; then
-            URLS=("https://downloads.immortalwrt.org/snapshots/targets/airoha/an7581/")
-            REGEX='immortalwrt-sdk-airoha-an7581_[^"]+\.tar\.(zst|xz)'
-          else
-            URLS=(
-              "https://downloads.immortalwrt.org/releases/24.10.2/targets/mediatek/filogic/"
-              "https://downloads.immortalwrt.org/releases/24.10-SNAPSHOT/targets/mediatek/filogic/"
-            )
-            REGEX='immortalwrt-sdk-[^"]*mediatek-filogic_[^"]+\.tar\.(zst|xz)'
-          fi
 
-          SDK_URL=""
-          for base in "${URLS[@]}"; do
-            html="$(curl -fsSL --retry 3 --max-time 30 "$base" || true)"
-            fname="$(printf '%s\n' "$html" | grep -oE "$REGEX" | head -n 1 || true)"
-            if [ -n "$fname" ]; then
-              SDK_URL="${base}${fname}"
-              break
+          if [ "$FMT" = "apk" ]; then
+            base="https://downloads.immortalwrt.org/snapshots/targets/airoha/an7581/"
+            html="$(curl -fsSL --retry 3 --max-time 30 "$base")"
+            fname="$(printf '%s\n' "$html" | grep -oE 'immortalwrt-sdk-airoha-an7581_[^"]+\.tar\.(zst|xz)' | head -n 1 || true)"
+            if [ -z "$fname" ]; then
+              echo "::error::未能在官方镜像找到 apk SDK"
+              exit 1
             fi
-          done
-          if [ -z "$SDK_URL" ]; then
-            echo "::error::未能在官方镜像找到 ${FMT} SDK"
-            exit 1
+            echo "下载 APK SDK: ${base}${fname}"
+            curl -fSL --retry 4 --retry-delay 5 "${base}${fname}" -o /workdir/sdk.tar
+            tar -xf /workdir/sdk.tar -C /workdir/sdk --strip-components=1
+            rm -f /workdir/sdk.tar
+          else
+            echo "克隆 237 上游源码 (padavanonly/immortalwrt-mt798x-6.6 @ ${OP237_COMMIT})"
+            git clone "$OP237_REPO" /workdir/sdk
+            git -C /workdir/sdk checkout "$OP237_COMMIT"
           fi
-          echo "下载 SDK: $SDK_URL"
-          curl -fSL --retry 4 --retry-delay 5 "$SDK_URL" -o /workdir/sdk.tar
-          tar -xf /workdir/sdk.tar -C /workdir/sdk --strip-components=1
-          rm -f /workdir/sdk.tar
           ls -la /workdir/sdk
+
+      - name: Restore 237 Toolchain Cache (ipk)
+        id: tc237
+        if: matrix.format == 'ipk'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TC_HASH="$(printf '%s:%s\n' "$(git -C /workdir/sdk rev-parse HEAD:tools)" "$(git -C /workdir/sdk rev-parse HEAD:toolchain)" | sha256sum | cut -c1-12)"
+          TC_ASSET="toolchain-op237-6.6-${TC_HASH}.tar.zst"
+          echo "tc_asset=${TC_ASSET}" >> "$GITHUB_OUTPUT"
+          mkdir -p /workdir/tc-dl
+          if gh release download sdk-237-cache -p "$TC_ASSET" -D /workdir/tc-dl --repo "$GITHUB_REPOSITORY" --clobber 2>/dev/null; then
+            echo "命中永久工具链缓存: ${TC_ASSET}"
+            tar -I 'zstd -d -T0' -xf "/workdir/tc-dl/${TC_ASSET}" -C /workdir/sdk
+            rm -rf /workdir/tc-dl
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "未命中工具链缓存: ${TC_ASSET}（首次构建将编译并缓存）"
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore Download Cache (dl)
         uses: actions/cache@v4
@@ -171,10 +179,30 @@ jobs:
             sdk-dl-${{ matrix.format }}-
 
       - name: Update Feeds & Pull Custom Plugins
+        env:
+          FMT: ${{ matrix.format }}
         run: |
           set -euo pipefail
           cd /workdir/sdk
           ./scripts/feeds update -a
+
+          # Match openwrt237 patch for libxcrypt GCC -Werror
+          if [ "$FMT" = "ipk" ] && [ -f feeds/packages/libs/libxcrypt/Makefile ]; then
+            python3 - <<'PY_XCRYPT'
+          from pathlib import Path
+          p = Path("feeds/packages/libs/libxcrypt/Makefile")
+          s = p.read_text()
+          if "TARGET_CFLAGS += -Wno-error -Wno-format-nonliteral" not in s and "include $(INCLUDE_DIR)/package.mk\n" in s:
+              s = s.replace(
+                  "include $(INCLUDE_DIR)/package.mk\n",
+                  "include $(INCLUDE_DIR)/package.mk\nTARGET_CFLAGS += -Wno-error -Wno-format-nonliteral\n",
+                  1,
+              )
+          if "--disable-werror" not in s and "\t--disable-shared \\\n" in s:
+              s = s.replace("\t--disable-shared \\\n", "\t--disable-werror \\\n\t--disable-shared \\\n", 1)
+          p.write_text(s)
+          PY_XCRYPT
+          fi
 
           # Avoid duplicate package names with feeds
           rm -rf feeds/luci/applications/luci-app-passwall \
@@ -207,13 +235,13 @@ jobs:
           done
           rm -rf "$T"
 
-          # 3) luci-app-passwall (only frontend; cores/deps from feeds)
+          # 3) luci-app-passwall (frontend only; cores/deps from feeds)
           T="$(mktemp -d)"
           clone https://github.com/Openwrt-Passwall/openwrt-passwall "$T/pw" main
           cp -a "$T/pw/luci-app-passwall" package/custom/luci-app-passwall
           rm -rf "$T"
 
-          # 4) luci-app-passwall2 (only frontend; cores/deps from feeds)
+          # 4) luci-app-passwall2 (frontend only; cores/deps from feeds)
           T="$(mktemp -d)"
           clone https://github.com/Openwrt-Passwall/openwrt-passwall2 "$T/pw2" main
           cp -a "$T/pw2/luci-app-passwall2" package/custom/luci-app-passwall2
@@ -241,7 +269,16 @@ jobs:
         run: |
           set -euo pipefail
           cd /workdir/sdk
-          cat > .config <<'EOF'
+          : > .config
+          if [ "$FMT" = "ipk" ]; then
+            cat >> .config <<'EOF'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m-nand-mtk=y
+          EOF
+          fi
+
+          cat >> .config <<'EOF'
           CONFIG_ALL=n
           CONFIG_ALL_KMODS=n
           CONFIG_ALL_NONSHARED=n
@@ -249,10 +286,10 @@ jobs:
           CONFIG_SDK=n
           CONFIG_SIGNED_PACKAGES=n
           # CONFIG_RUBY_ENABLE_YJIT is not set
-          CONFIG_PACKAGE_luci-theme-vantage=m
-          CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=m
           CONFIG_PACKAGE_xz-utils=y
           CONFIG_PACKAGE_xz=m
+          CONFIG_PACKAGE_luci-theme-vantage=m
+          CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=m
           CONFIG_PACKAGE_luci-app-store=m
           CONFIG_PACKAGE_luci-lib-taskd=m
           CONFIG_PACKAGE_luci-lib-xterm=m
@@ -310,14 +347,8 @@ jobs:
           CONFIG_PACKAGE_microsocks=m
           CONFIG_PACKAGE_tcping=m
           EOF
-          # Remove leading indentation from heredoc lines
           sed -i 's/^          //' .config
 
-          # Preserve SDK's native package manager setting (USE_APK)
-          if [ -f config.buildinfo ]; then
-            echo "=== config.buildinfo USE_APK ==="
-            grep -E 'CONFIG_USE_APK' config.buildinfo || true
-          fi
           if [ "$FMT" = "apk" ]; then
             echo "CONFIG_USE_APK=y" >> .config
           else
@@ -334,11 +365,11 @@ jobs:
             echo "::error::IPK 构建意外启用了 CONFIG_USE_APK=y"
             exit 1
           fi
-
           if grep -qx 'CONFIG_RUBY_ENABLE_YJIT=y' .config; then
             echo "::error::CONFIG_RUBY_ENABLE_YJIT 仍为 y，会触发 rust/host 编译"
             exit 1
           fi
+
           echo "=== passwall/passwall2 resolved options ==="
           grep -E '^#? ?CONFIG_PACKAGE_(luci-app-passwall2?_(INCLUDE_|Iptables_|Nftables_|Basic_Core_))' .config || true
 
@@ -360,11 +391,44 @@ jobs:
             exit 1
           fi
 
-      - name: Compile Selected Packages (${{ matrix.format }})
+      - name: Build & Cache 237 Toolchain (ipk)
+        if: matrix.format == 'ipk' && steps.tc237.outputs.restored != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TC_ASSET: ${{ steps.tc237.outputs.tc_asset }}
         run: |
           set -euo pipefail
           cd /workdir/sdk
-          # Only download/compile packages enabled in .config
+          make tools/download toolchain/download -j8
+          make tools/compile -j"$(nproc)" || make tools/compile -j1 V=s
+          make toolchain/compile -j"$(nproc)" || make toolchain/compile -j1 V=s
+          make tools/install toolchain/install -j"$(nproc)"
+
+          # Persist reusable toolchain tarball to Release sdk-237-cache
+          STAGING_ITEMS=()
+          for d in staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-*; do
+            [ -e "$d" ] && STAGING_ITEMS+=("$d")
+          done
+          tar -I 'zstd -T0 -10' -cf "/workdir/${TC_ASSET}" "${STAGING_ITEMS[@]}"
+          ls -lh "/workdir/${TC_ASSET}"
+          if ! gh release view sdk-237-cache --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create sdk-237-cache --repo "$GITHUB_REPOSITORY" --title "Cached 237 Toolchain (MT798x 6.6)" --notes "Reusable toolchain cache for IPK builds from padavanonly/immortalwrt-mt798x-6.6"
+          fi
+          gh release upload sdk-237-cache "/workdir/${TC_ASSET}" --repo "$GITHUB_REPOSITORY" --clobber
+          rm -f "/workdir/${TC_ASSET}"
+
+      - name: Compile Selected Packages (${{ matrix.format }})
+        env:
+          FMT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          cd /workdir/sdk
+
+          if [ "$FMT" = "ipk" ]; then
+            # Ensure target/linux headers are prepared for package deps (e.g. kmod-usb-printer stub)
+            make target/linux/compile -j"$(nproc)" || make target/linux/compile -j1 V=s
+          fi
+
           TARGETS=(
             package/custom/luci-theme-vantage
             package/custom/luci-app-store
@@ -439,7 +503,6 @@ jobs:
               stem = fname[:-len(ext)]
               if fmt == "ipk":
                   return stem.split("_", 1)[0]
-              # OpenWrt APK naming: <name>-<ver>-r<rel>.apk or <name>-<ver>.apk
               m = re.match(r"^([A-Za-z0-9.+_-]+?)-\d", stem)
               return m.group(1) if m else stem
 
@@ -461,9 +524,8 @@ jobs:
           missing = sorted(primary_names - seen_primary)
           print(f"[{fmt}] primary={len(seen_primary)} deps={len(list((out_dir / 'deps').glob(f'*{ext}')))}")
           if missing:
-              print(f"[{fmt}] NOTE missing primary names (check exact pkg name): {missing}")
+              print(f"[{fmt}] NOTE missing primary names: {missing}")
 
-          # Require core items exist
           core_must = {"luci-theme-vantage", "luci-app-store", "luci-app-passwall", "luci-app-passwall2",
                        "luci-app-openclash", "luci-app-npc", "npc", "luci-app-usb-printer", "p910nd",
                        "luci-app-ttyd", "ttyd", "xray-core", "sing-box", "chinadns-ng", "geoview",
@@ -472,7 +534,6 @@ jobs:
           if core_miss:
               raise SystemExit(f"ERROR missing core {fmt} packages: {core_miss}")
 
-          # Build bundle tarball
           bundle = out_dir / f"an758x-pkgs-{fmt}.tar.gz"
           with tarfile.open(bundle, "w:gz") as tf:
               for sub in ("primary", "deps"):
@@ -522,10 +583,9 @@ jobs:
           ls -lh stage
 
           BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %Z')"
-          NOTES="$(printf 'Airoha AN7581 / AN7583 (aarch64_cortex-a53) 独立用户态插件包，同时提供 APK 与 IPK。\n\n- Updated: %s\n- Upstream: `%s`\n- [upstream-fingerprint: %s]\n' "$BUILD_TIME" "$UPSTREAM_SUMMARY" "$UPSTREAM_FP")"
+          NOTES="$(printf 'Airoha AN7581 / AN7583 (APK, ImmortalWrt Snapshot SDK) 与 MT798x 237 (IPK, padavanonly/immortalwrt-mt798x-6.6 @ %s) 独立用户态插件包。\n\n- Updated: %s\n- Upstream: `%s`\n- [upstream-fingerprint: %s]\n' "$OP237_COMMIT" "$BUILD_TIME" "$UPSTREAM_SUMMARY" "$UPSTREAM_FP")"
 
           if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Clean old assets so renamed versions don't pile up
             OLD_ASSETS="$(gh release view latest --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' || true)"
             for a in $OLD_ASSETS; do
               gh release delete-asset latest "$a" --repo "$GITHUB_REPOSITORY" --yes || true
