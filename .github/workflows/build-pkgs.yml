@@ -517,37 +517,29 @@ jobs:
             fi
           fi
 
-          # 清理 tmp/.packagedeps 中赋值右侧的 kernel/* 与 firmware/* 编译依赖（保留左侧目标名），避免运行时 kmod 依赖触发整套内核编译
-          python3 - <<'PY_STRIP_KDEPS'
+          # 直接修补 scripts/package-metadata.pl，使 prepare-tmpinfo 每次生成 tmp/.packagedeps 都跳过 kernel/* 与 firmware/* 编译边
+          python3 - <<'PY_PATCH_META'
+          from pathlib import Path
+          p = Path("scripts/package-metadata.pl")
+          s = p.read_text(encoding="utf-8")
+          a = "my $depstr = sprintf '$(curdir)/%s/compile', $vdep->{src}{path};"
+          b = "my $depstr = sprintf '$(curdir)/%s/compile', $src_dep->{path}.$depsuffix;"
+          assert a in s and b in s, "package-metadata.pl anchors not found"
+          if "next if $vdep->{src}{path} =~ m{^(?:kernel|firmware)/};" not in s:
+              s = s.replace(a, "next if $vdep->{src}{path} =~ m{^(?:kernel|firmware)/};\n\t\t\t\t\t" + a, 1)
+          if "next if $src_dep->{path} =~ m{^(?:kernel|firmware)/};" not in s:
+              s = s.replace(b, "next if $src_dep->{path} =~ m{^(?:kernel|firmware)/};\n\t\t\t\t" + b, 1)
+          p.write_text(s, encoding="utf-8")
+          PY_PATCH_META
+          perl -c scripts/package-metadata.pl
+          ./scripts/package-metadata.pl mk tmp/.packageinfo > tmp/.packagedeps
+          python3 - <<'PY_CHECK_DEPS'
           import pathlib, re
-          p = pathlib.Path("tmp/.packagedeps")
-          if p.exists():
-              out = []
-              stripped = 0
-              for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                  if "+=" in line or ":=" in line:
-                      sep = "+=" if "+=" in line else ":="
-                      lhs, rhs = line.split(sep, 1)
-                      if re.search(r'\$\(curdir\)/(?:kernel|firmware)/', rhs):
-                          rhs2 = re.sub(r'\$\(if\s+[^,]+,\s*\$\(curdir\)/(?:kernel|firmware)/[^)\s]+/compile\s*\)', '', rhs)
-                          rhs2 = re.sub(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', '', rhs2)
-                          if rhs2 != rhs:
-                              stripped += 1
-                          out.append(f"{lhs}{sep}{rhs2}")
-                          continue
-                  out.append(line)
-              new_txt = "\n".join(out) + "\n"
-              p.write_text(new_txt, encoding="utf-8")
-              bad = [l for l in out if l.lstrip().startswith(("+=", ":="))]
-              leftover = [
-                  l for l in out
-                  if ("+=" in l or ":=" in l)
-                  and re.search(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', l.split("+=" if "+=" in l else ":=", 1)[1])
-              ]
-              print(f"Stripped kernel/firmware RHS deps from tmp/.packagedeps (lines={stripped}, bad_lhs={len(bad)}, leftover_rhs={len(leftover)})")
-              assert not bad and not leftover
-          PY_STRIP_KDEPS
-          touch tmp/.packagedeps
+          lines = pathlib.Path("tmp/.packagedeps").read_text(encoding="utf-8", errors="ignore").splitlines()
+          left = [l for l in lines if ("+=" in l or ":=" in l) and re.search(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', l.split("+=" if "+=" in l else ":=", 1)[1])]
+          print(f"Verified tmp/.packagedeps kernel/firmware RHS compile deps: {len(left)}")
+          assert not left, f"Unexpected kernel/firmware compile deps: {left[:5]}"
+          PY_CHECK_DEPS
 
           # 先暂存用户态基础库并确保 apk/host 签名键就绪
           make package/libs/toolchain/compile -j"$(nproc)" || make package/libs/toolchain/compile -j1 V=s
