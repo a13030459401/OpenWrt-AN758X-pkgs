@@ -517,17 +517,35 @@ jobs:
             fi
           fi
 
-          # 清理 tmp/.packagedeps 中的 kernel/* 与 firmware/* 编译依赖，避免运行时 kmod 依赖触发整套内核编译
+          # 清理 tmp/.packagedeps 中赋值右侧的 kernel/* 与 firmware/* 编译依赖（保留左侧目标名），避免运行时 kmod 依赖触发整套内核编译
           python3 - <<'PY_STRIP_KDEPS'
           import pathlib, re
           p = pathlib.Path("tmp/.packagedeps")
           if p.exists():
-              txt = p.read_text(encoding="utf-8", errors="ignore")
-              txt = re.sub(r'\$\(if\s+[^,]+,\s*\$\(curdir\)/(?:kernel|firmware)/[^)\s]+/compile\s*\)', '', txt)
-              txt = re.sub(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', '', txt)
-              p.write_text(txt, encoding="utf-8")
-              leftover = re.findall(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', txt)
-              print(f"Stripped kernel/firmware deps from tmp/.packagedeps (leftover={len(leftover)})")
+              out = []
+              stripped = 0
+              for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                  if "+=" in line or ":=" in line:
+                      sep = "+=" if "+=" in line else ":="
+                      lhs, rhs = line.split(sep, 1)
+                      if re.search(r'\$\(curdir\)/(?:kernel|firmware)/', rhs):
+                          rhs2 = re.sub(r'\$\(if\s+[^,]+,\s*\$\(curdir\)/(?:kernel|firmware)/[^)\s]+/compile\s*\)', '', rhs)
+                          rhs2 = re.sub(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', '', rhs2)
+                          if rhs2 != rhs:
+                              stripped += 1
+                          out.append(f"{lhs}{sep}{rhs2}")
+                          continue
+                  out.append(line)
+              new_txt = "\n".join(out) + "\n"
+              p.write_text(new_txt, encoding="utf-8")
+              bad = [l for l in out if l.lstrip().startswith(("+=", ":="))]
+              leftover = [
+                  l for l in out
+                  if ("+=" in l or ":=" in l)
+                  and re.search(r'\$\(curdir\)/(?:kernel|firmware)/\S+/compile', l.split("+=" if "+=" in l else ":=", 1)[1])
+              ]
+              print(f"Stripped kernel/firmware RHS deps from tmp/.packagedeps (lines={stripped}, bad_lhs={len(bad)}, leftover_rhs={len(leftover)})")
+              assert not bad and not leftover
           PY_STRIP_KDEPS
           touch tmp/.packagedeps
 
