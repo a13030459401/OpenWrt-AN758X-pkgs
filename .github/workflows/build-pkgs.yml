@@ -32,10 +32,22 @@ jobs:
     permissions:
       contents: read
     outputs:
+      matrix_json: ${{ steps.matrix.outputs.matrix_json }}
       should_build: ${{ steps.upstream.outputs.should_build }}
       upstream_fp: ${{ steps.upstream.outputs.upstream_fp }}
       upstream_summary: ${{ steps.upstream.outputs.upstream_summary }}
     steps:
+      - name: Resolve Build Matrix
+        id: matrix
+        run: |
+          FMT="${{ inputs.formats || 'both' }}"
+          case "$FMT" in
+            both) echo 'matrix_json=[{"format":"apk","runner":"ubuntu-24.04"},{"format":"ipk","runner":"ubuntu-22.04"}]' >> "$GITHUB_OUTPUT" ;;
+            apk)  echo 'matrix_json=[{"format":"apk","runner":"ubuntu-24.04"}]' >> "$GITHUB_OUTPUT" ;;
+            ipk)  echo 'matrix_json=[{"format":"ipk","runner":"ubuntu-22.04"}]' >> "$GITHUB_OUTPUT" ;;
+            *)    echo "::error::不支持的 formats: $FMT"; exit 1 ;;
+          esac
+
       - name: Check Upstream Plugin Updates
         id: upstream
         env:
@@ -95,18 +107,14 @@ jobs:
 
   build:
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true' && ((inputs.formats || 'both') == 'both' || (inputs.formats || 'both') == matrix.format)
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - format: apk
-            runner: ubuntu-24.04
-          - format: ipk
-            runner: ubuntu-22.04
+        include: ${{ fromJSON(needs.prepare.outputs.matrix_json) }}
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
