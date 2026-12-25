@@ -248,6 +248,7 @@ jobs:
           CONFIG_AUTOREMOVE=n
           CONFIG_SDK=n
           CONFIG_SIGNED_PACKAGES=n
+          # CONFIG_RUBY_ENABLE_YJIT is not set
           CONFIG_PACKAGE_luci-theme-vantage=m
           CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=m
           CONFIG_PACKAGE_xz-utils=y
@@ -334,6 +335,10 @@ jobs:
             exit 1
           fi
 
+          if grep -qx 'CONFIG_RUBY_ENABLE_YJIT=y' .config; then
+            echo "::error::CONFIG_RUBY_ENABLE_YJIT 仍为 y，会触发 rust/host 编译"
+            exit 1
+          fi
           echo "=== passwall/passwall2 resolved options ==="
           grep -E '^#? ?CONFIG_PACKAGE_(luci-app-passwall2?_(INCLUDE_|Iptables_|Nftables_|Basic_Core_))' .config || true
 
