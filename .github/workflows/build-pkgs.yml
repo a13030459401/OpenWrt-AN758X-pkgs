@@ -19,6 +19,9 @@ on:
 env:
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  PONWRT_REPO: https://github.com/qwe-qaq/ponwrt.git
+  PONWRT_BRANCH: master
+  PONWRT_TC_REPO: a13030459401/OpenWrt-AN758X-base
   OP237_REPO: https://github.com/padavanonly/immortalwrt-mt798x-6.6.git
   OP237_COMMIT: ec9ef10efc65da1e6d1de4e2c043c0e13d08eed8
 
@@ -119,6 +122,13 @@ jobs:
       - name: Checkout Repo
         uses: actions/checkout@v4
 
+      - name: Setup Go for Prebuilt Toolchain (apk)
+        if: matrix.format == 'apk'
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
       - name: Free Disk Space & Install Dependencies
         run: |
           set -euo pipefail
@@ -139,23 +149,33 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /workdir
 
           if [ "$FMT" = "apk" ]; then
-            base="https://downloads.immortalwrt.org/snapshots/targets/airoha/an7581/"
-            html="$(curl -fsSL --retry 3 --max-time 30 "$base")"
-            fname="$(printf '%s\n' "$html" | grep -oE 'immortalwrt-sdk-airoha-an7581_[^"]+\.tar\.(zst|xz)' | head -n 1 || true)"
-            if [ -z "$fname" ]; then
-              echo "::error::未能在官方镜像找到 apk SDK"
-              exit 1
-            fi
-            echo "下载 APK SDK: ${base}${fname}"
-            curl -fSL --retry 4 --retry-delay 5 "${base}${fname}" -o /workdir/sdk.tar
-            tar -xf /workdir/sdk.tar -C /workdir/sdk --strip-components=1
-            rm -f /workdir/sdk.tar
+            echo "克隆 PonWrt 上游源码 (${PONWRT_REPO} @ ${PONWRT_BRANCH})"
+            git clone --depth 1 -b "$PONWRT_BRANCH" "$PONWRT_REPO" /workdir/sdk
           else
-            echo "克隆 237 上游源码 (padavanonly/immortalwrt-mt798x-6.6 @ ${OP237_COMMIT})"
+            echo "克隆 237 上游源码 (${OP237_REPO} @ ${OP237_COMMIT})"
             git clone "$OP237_REPO" /workdir/sdk
             git -C /workdir/sdk checkout "$OP237_COMMIT"
           fi
           ls -la /workdir/sdk
+
+      - name: Restore PonWrt Toolchain Cache from OpenWrt-AN758X-base (apk)
+        id: tcapk
+        if: matrix.format == 'apk'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /workdir/tc-dl
+          ASSET="$(gh release view toolchain-cache --repo "$PONWRT_TC_REPO" --json assets -q '.assets | sort_by(.createdAt) | reverse | map(select(.name | startswith("toolchain-airoha-an7581-prebuilt-"))) | .[0].name // ""' 2>/dev/null || true)"
+          if [ -z "$ASSET" ]; then
+            echo "::error::未能在 ${PONWRT_TC_REPO} 的 toolchain-cache 找到 toolchain-airoha-an7581-prebuilt-*.tar.zst"
+            exit 1
+          fi
+          echo "下载并恢复 PonWrt 预编译工具链: ${ASSET}"
+          gh release download toolchain-cache --repo "$PONWRT_TC_REPO" -p "$ASSET" -D /workdir/tc-dl --clobber
+          tar -I 'zstd -d -T0' -xf "/workdir/tc-dl/${ASSET}" -C /workdir/sdk
+          rm -rf /workdir/tc-dl
+          echo "restored=true" >> "$GITHUB_OUTPUT"
 
       - name: Restore 237 Toolchain Cache (ipk)
         id: tc237
@@ -266,6 +286,18 @@ jobs:
           chmod 0755 package/custom/luci-app-npc/root/etc/init.d/npc \
                      package/custom/luci-app-npc/root/etc/uci-defaults/luci-npc 2>/dev/null || true
 
+          # 7) Match PonWrt libffi workaround for python3 _ctypes
+          if [ "$FMT" = "apk" ]; then
+            mkdir -p package/custom/libffi
+            curl -fsSL --retry 3 --max-time 60 \
+              https://raw.githubusercontent.com/immortalwrt/immortalwrt/master/package/libs/libffi/Makefile \
+              -o package/custom/libffi/Makefile
+            PY3MK="feeds/packages/lang/python/python3/Makefile"
+            if [ -f "$PY3MK" ] && ! grep -q 'PKG_BUILD_DEPENDS:=bluez libffi' "$PY3MK"; then
+              sed -i 's|^PKG_BUILD_DEPENDS:=bluez|PKG_BUILD_DEPENDS:=bluez libffi|' "$PY3MK"
+            fi
+          fi
+
           ./scripts/feeds install -a
           rm -f tmp/.packageinfo tmp/.targetinfo tmp/info/.scan-*.stamp tmp/info/.files* tmp/.config-package.in
           find package/custom -type f -exec touch {} + 2>/dev/null || true
@@ -278,11 +310,21 @@ jobs:
           set -euo pipefail
           cd /workdir/sdk
           : > .config
-          if [ "$FMT" = "ipk" ]; then
+          if [ "$FMT" = "apk" ]; then
+            cat >> .config <<'EOF'
+          CONFIG_TARGET_airoha=y
+          CONFIG_TARGET_airoha_an7581=y
+          CONFIG_TARGET_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y
+          CONFIG_PACKAGE_printer-support=y
+          CONFIG_PACKAGE_kmod-usb-printer=m
+          CONFIG_USE_APK=y
+          EOF
+          else
             cat >> .config <<'EOF'
           CONFIG_TARGET_mediatek=y
           CONFIG_TARGET_mediatek_filogic=y
           CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m-nand-mtk=y
+          # CONFIG_USE_APK is not set
           EOF
           fi
 
@@ -357,12 +399,6 @@ jobs:
           EOF
           sed -i 's/^          //' .config
 
-          if [ "$FMT" = "apk" ]; then
-            echo "CONFIG_USE_APK=y" >> .config
-          else
-            echo "# CONFIG_USE_APK is not set" >> .config
-          fi
-
           make defconfig
 
           if [ "$FMT" = "apk" ] && ! grep -qx 'CONFIG_USE_APK=y' .config; then
@@ -399,6 +435,16 @@ jobs:
             exit 1
           fi
 
+      - name: Prepare Restored PonWrt Toolchain Stamps & Prebuilt Host (apk)
+        if: matrix.format == 'apk'
+        run: |
+          set -euo pipefail
+          cd /workdir/sdk
+          chmod +x "$GITHUB_WORKSPACE/scripts/prepare-build-host.sh" "$GITHUB_WORKSPACE/scripts/prepare-rust.sh" "$GITHUB_WORKSPACE/scripts/pwrt-cache.sh"
+          CACHE_EXACT=true bash "$GITHUB_WORKSPACE/scripts/pwrt-cache.sh" prepare /workdir/sdk
+          bash "$GITHUB_WORKSPACE/scripts/prepare-build-host.sh" /workdir/sdk || true
+          bash "$GITHUB_WORKSPACE/scripts/prepare-rust.sh" /workdir/sdk || true
+
       - name: Build & Cache 237 Toolchain (ipk)
         if: matrix.format == 'ipk' && steps.tc237.outputs.restored != 'true'
         env:
@@ -412,7 +458,6 @@ jobs:
           make toolchain/compile -j"$(nproc)" || make toolchain/compile -j1 V=s
           make tools/install toolchain/install -j"$(nproc)"
 
-          # Persist reusable toolchain tarball to Release sdk-237-cache
           STAGING_ITEMS=()
           for d in staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-*; do
             [ -e "$d" ] && STAGING_ITEMS+=("$d")
@@ -432,10 +477,7 @@ jobs:
           set -euo pipefail
           cd /workdir/sdk
 
-          if [ "$FMT" = "ipk" ]; then
-            # Ensure target/linux headers are prepared for package deps (e.g. kmod-usb-printer stub)
-            make target/linux/compile -j"$(nproc)" || make target/linux/compile -j1 V=s
-          fi
+          make target/linux/compile -j"$(nproc)" || make target/linux/compile -j1 V=s
 
           TARGETS=(
             package/custom/luci-theme-vantage
@@ -591,7 +633,7 @@ jobs:
           ls -lh stage
 
           BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %Z')"
-          NOTES="$(printf 'Airoha AN7581 / AN7583 (APK, ImmortalWrt Snapshot SDK) 与 MT798x 237 (IPK, padavanonly/immortalwrt-mt798x-6.6 @ %s) 独立用户态插件包。\n\n- Updated: %s\n- Upstream: `%s`\n- [upstream-fingerprint: %s]\n' "$OP237_COMMIT" "$BUILD_TIME" "$UPSTREAM_SUMMARY" "$UPSTREAM_FP")"
+          NOTES="$(printf 'Airoha AN7581 / AN7583 (APK, qwe-qaq/ponwrt + toolchain-cache) 与 MT798x 237 (IPK, padavanonly/immortalwrt-mt798x-6.6 @ %s) 独立用户态插件包。\n\n- Updated: %s\n- Upstream: `%s`\n- [upstream-fingerprint: %s]\n' "$OP237_COMMIT" "$BUILD_TIME" "$UPSTREAM_SUMMARY" "$UPSTREAM_FP")"
 
           if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             OLD_ASSETS="$(gh release view latest --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' || true)"

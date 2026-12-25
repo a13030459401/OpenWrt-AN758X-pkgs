@@ -1,6 +1,6 @@
 # OpenWrt-AN758X-pkgs
 
-独立编译并发布 Airoha AN7581 / AN7583（`aarch64_cortex-a53`, musl）及通用 `all` 架构的用户态插件包，同时产出 **`.apk`**（ImmortalWrt Snapshot SDK）和 **`.ipk`**（`padavanonly/immortalwrt-mt798x-6.6` @ `ec9ef10e`，对齐 `openwrt237`）两种格式。
+独立编译并发布 Airoha AN7581 / AN7583（`aarch64_cortex-a53`, musl）及通用 `all` 架构的用户态插件包，同时产出 **`.apk`**（`qwe-qaq/ponwrt` `master` + `OpenWrt-AN758X-base` `toolchain-cache`）和 **`.ipk`**（`padavanonly/immortalwrt-mt798x-6.6` @ `ec9ef10e`，对齐 `openwrt237`）两种格式。
 
 > 本仓库为公开仓库，仅包含通用开源插件与占位配置 `luci-app-npc`（`1.2.3.4` / `abcdefg` / `enable '0'`）。不包含任何私有配置、密钥或 `kmod-*` 内核模块。
 
