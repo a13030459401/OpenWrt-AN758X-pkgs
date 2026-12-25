@@ -1,0 +1,524 @@
+name: Build Detached Packages (APK & IPK)
+
+on:
+  schedule:
+    # 每天北京时间 00:18 (UTC 16:18) 检测上游插件更新
+    - cron: '18 16 * * *'
+  workflow_dispatch:
+    inputs:
+      formats:
+        description: '构建格式（both / apk / ipk）'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - apk
+          - ipk
+
+env:
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+  group: an758x-pkgs-build
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      formats: ${{ steps.matrix.outputs.formats }}
+      should_build: ${{ steps.upstream.outputs.should_build }}
+      upstream_fp: ${{ steps.upstream.outputs.upstream_fp }}
+      upstream_summary: ${{ steps.upstream.outputs.upstream_summary }}
+    steps:
+      - name: Resolve Format Matrix
+        id: matrix
+        run: |
+          FMT="${{ inputs.formats || 'both' }}"
+          case "$FMT" in
+            both) echo 'formats=["apk","ipk"]' >> "$GITHUB_OUTPUT" ;;
+            apk)  echo 'formats=["apk"]' >> "$GITHUB_OUTPUT" ;;
+            ipk)  echo 'formats=["ipk"]' >> "$GITHUB_OUTPUT" ;;
+            *)    echo "::error::不支持的 formats: $FMT"; exit 1 ;;
+          esac
+
+      - name: Check Upstream Plugin Updates
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          fetch_sha() {
+            local url="$1" ref="$2" out sha
+            for attempt in 1 2 3; do
+              if out="$(git ls-remote "$url" "refs/heads/${ref}" 2>/dev/null)"; then
+                sha="$(printf '%s\n' "$out" | awk 'NR==1{print $1}')"
+                if [ -n "$sha" ]; then
+                  printf '%s\n' "$sha"
+                  return 0
+                fi
+              fi
+              sleep $((attempt * 2))
+            done
+            echo "::error::获取上游分支失败: ${url} (${ref})" >&2
+            return 1
+          }
+
+          SHA_VANTAGE="$(fetch_sha https://github.com/anothaDev/luci-theme-vantage.git main)"
+          SHA_ISTORE="$(fetch_sha https://github.com/linkease/istore.git main)"
+          SHA_PW="$(fetch_sha https://github.com/Openwrt-Passwall/openwrt-passwall.git main)"
+          SHA_PW2="$(fetch_sha https://github.com/Openwrt-Passwall/openwrt-passwall2.git main)"
+          SHA_OC="$(fetch_sha https://github.com/vernesong/OpenClash.git master)"
+          SHA_SELF="${GITHUB_SHA}"
+
+          FP_RAW="$(printf 'self=%s\nvantage=%s\nistore=%s\npasswall=%s\npasswall2=%s\nopenclash=%s\n' \
+            "$SHA_SELF" "$SHA_VANTAGE" "$SHA_ISTORE" "$SHA_PW" "$SHA_PW2" "$SHA_OC")"
+          UPSTREAM_FP="$(printf '%s\n' "$FP_RAW" | sha256sum | cut -c1-16)"
+          UPSTREAM_SUMMARY="self=${SHA_SELF:0:8} vantage=${SHA_VANTAGE:0:8} istore=${SHA_ISTORE:0:8} pw=${SHA_PW:0:8} pw2=${SHA_PW2:0:8} oc=${SHA_OC:0:8}"
+
+          echo "当前插件快照: ${UPSTREAM_SUMMARY}"
+          echo "当前指纹: ${UPSTREAM_FP}"
+
+          PUBLISHED_BODY="$(gh release view latest --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)"
+          PUBLISHED_FP="$(printf '%s\n' "$PUBLISHED_BODY" | sed -n 's/.*\[upstream-fingerprint: \([0-9a-f]\{16\}\)\].*/\1/p' | head -n 1)"
+          ASSETS="$(gh release view latest --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)"
+          HAS_BOTH="false"
+          if printf '%s\n' "$ASSETS" | grep -Fxq 'an758x-pkgs-apk.tar.gz' && \
+             printf '%s\n' "$ASSETS" | grep -Fxq 'an758x-pkgs-ipk.tar.gz'; then
+            HAS_BOTH="true"
+          fi
+
+          SHOULD_BUILD="true"
+          if [ "$EVENT_NAME" = "schedule" ] && [ -n "$PUBLISHED_FP" ] && [ "$PUBLISHED_FP" = "$UPSTREAM_FP" ] && [ "$HAS_BOTH" = "true" ]; then
+            echo "定时检查：插件源码无更新且双格式包完整，跳过本次编译。"
+            SHOULD_BUILD="false"
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "upstream_fp=${UPSTREAM_FP}" >> "$GITHUB_OUTPUT"
+          echo "upstream_summary=${UPSTREAM_SUMMARY}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        format: ${{ fromJSON(needs.prepare.outputs.formats) }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Free Disk Space & Install Dependencies
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libssl-dev python3-setuptools python3-pyelftools \
+            rsync swig unzip zlib1g-dev file wget zstd jq curl dos2unix libelf-dev
+
+      - name: Download & Extract ImmortalWrt SDK (${{ matrix.format }})
+        env:
+          FMT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          mkdir -p /workdir/sdk
+          if [ "$FMT" = "apk" ]; then
+            URLS=("https://downloads.immortalwrt.org/snapshots/targets/airoha/an7581/")
+            REGEX='immortalwrt-sdk-airoha-an7581_[^"]+\.tar\.(zst|xz)'
+          else
+            URLS=(
+              "https://downloads.immortalwrt.org/releases/24.10.2/targets/mediatek/filogic/"
+              "https://downloads.immortalwrt.org/releases/24.10-SNAPSHOT/targets/mediatek/filogic/"
+            )
+            REGEX='immortalwrt-sdk-[^"]*mediatek-filogic_[^"]+\.tar\.(zst|xz)'
+          fi
+
+          SDK_URL=""
+          for base in "${URLS[@]}"; do
+            html="$(curl -fsSL --retry 3 --max-time 30 "$base" || true)"
+            fname="$(printf '%s\n' "$html" | grep -oE "$REGEX" | head -n 1 || true)"
+            if [ -n "$fname" ]; then
+              SDK_URL="${base}${fname}"
+              break
+            fi
+          done
+          if [ -z "$SDK_URL" ]; then
+            echo "::error::未能在官方镜像找到 ${FMT} SDK"
+            exit 1
+          fi
+          echo "下载 SDK: $SDK_URL"
+          curl -fSL --retry 4 --retry-delay 5 "$SDK_URL" -o /workdir/sdk.tar
+          tar -xf /workdir/sdk.tar -C /workdir/sdk --strip-components=1
+          rm -f /workdir/sdk.tar
+          ls -la /workdir/sdk
+
+      - name: Restore Download Cache (dl)
+        uses: actions/cache@v4
+        with:
+          path: /workdir/sdk/dl
+          key: sdk-dl-${{ matrix.format }}-${{ needs.prepare.outputs.upstream_fp }}
+          restore-keys: |
+            sdk-dl-${{ matrix.format }}-
+
+      - name: Update Feeds & Pull Custom Plugins
+        run: |
+          set -euo pipefail
+          cd /workdir/sdk
+          ./scripts/feeds update -a
+
+          # Avoid duplicate package names with feeds
+          rm -rf feeds/luci/applications/luci-app-passwall \
+                 feeds/luci/applications/luci-app-passwall2 \
+                 feeds/luci/applications/luci-app-openclash \
+                 feeds/luci/applications/luci-app-npc
+
+          mkdir -p package/custom
+
+          clone() {
+            local url="$1" dir="$2" br="$3"
+            git clone --depth 1 -b "$br" "$url" "$dir"
+          }
+
+          # 1) luci-theme-vantage
+          T="$(mktemp -d)"
+          clone https://github.com/anothaDev/luci-theme-vantage "$T/vantage" main
+          cp -a "$T/vantage/luci-theme-vantage" package/custom/luci-theme-vantage
+          rm -rf "$T"
+
+          # 2) luci-app-store (iStore + taskd deps)
+          T="$(mktemp -d)"
+          clone https://github.com/linkease/istore "$T/istore" main
+          for p in luci-app-store luci-lib-taskd luci-lib-xterm taskd; do
+            cp -a "$T/istore/luci/$p" "package/custom/$p"
+          done
+          rm -rf "$T"
+
+          # 3) luci-app-passwall (only frontend; cores/deps from feeds)
+          T="$(mktemp -d)"
+          clone https://github.com/Openwrt-Passwall/openwrt-passwall "$T/pw" main
+          cp -a "$T/pw/luci-app-passwall" package/custom/luci-app-passwall
+          rm -rf "$T"
+
+          # 4) luci-app-passwall2 (only frontend; cores/deps from feeds)
+          T="$(mktemp -d)"
+          clone https://github.com/Openwrt-Passwall/openwrt-passwall2 "$T/pw2" main
+          cp -a "$T/pw2/luci-app-passwall2" package/custom/luci-app-passwall2
+          rm -rf "$T"
+
+          # 5) luci-app-openclash
+          T="$(mktemp -d)"
+          clone https://github.com/vernesong/OpenClash "$T/oc" master
+          cp -a "$T/oc/luci-app-openclash" package/custom/luci-app-openclash
+          rm -rf "$T"
+
+          # 6) luci-app-npc (vendored dummy config)
+          cp -a "$GITHUB_WORKSPACE/packages-src/luci-app-npc" package/custom/luci-app-npc
+          chmod 0755 package/custom/luci-app-npc/root/etc/init.d/npc \
+                     package/custom/luci-app-npc/root/etc/uci-defaults/luci-npc 2>/dev/null || true
+
+          ./scripts/feeds install -a
+          rm -f tmp/.packageinfo tmp/.targetinfo tmp/info/.scan-*.stamp tmp/info/.files* tmp/.config-package.in
+          find package/custom -type f -exec touch {} + 2>/dev/null || true
+          make prepare-tmpinfo OPENWRT_BUILD= V=s 2>&1 | tail -n 40
+
+      - name: Configure Packages & Validate (defconfig)
+        env:
+          FMT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          cd /workdir/sdk
+          cat > .config <<'EOF'
+          CONFIG_ALL=n
+          CONFIG_ALL_KMODS=n
+          CONFIG_ALL_NONSHARED=n
+          CONFIG_AUTOREMOVE=n
+          CONFIG_SDK=n
+          CONFIG_SIGNED_PACKAGES=n
+          CONFIG_PACKAGE_luci-theme-vantage=m
+          CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=m
+          CONFIG_PACKAGE_luci-app-store=m
+          CONFIG_PACKAGE_luci-lib-taskd=m
+          CONFIG_PACKAGE_luci-lib-xterm=m
+          CONFIG_PACKAGE_taskd=m
+          CONFIG_PACKAGE_luci-app-passwall=m
+          CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=m
+          CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y
+          # CONFIG_PACKAGE_luci-app-passwall_Iptables_Transparent_Proxy is not set
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SmartDNS is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_NaiveProxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadow_TLS is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Simple_Obfs is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin is not set
+          CONFIG_PACKAGE_luci-app-passwall2=m
+          CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=m
+          CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All=y
+          CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y
+          # CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin is not set
+          CONFIG_PACKAGE_luci-app-openclash=m
+          CONFIG_PACKAGE_luci-app-npc=m
+          CONFIG_PACKAGE_luci-i18n-npc-zh-cn=m
+          CONFIG_PACKAGE_npc=m
+          CONFIG_PACKAGE_luci-app-usb-printer=m
+          CONFIG_PACKAGE_luci-i18n-usb-printer-zh-cn=m
+          CONFIG_PACKAGE_p910nd=m
+          CONFIG_PACKAGE_luci-app-ttyd=m
+          CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=m
+          CONFIG_PACKAGE_ttyd=m
+          CONFIG_PACKAGE_xray-core=m
+          CONFIG_PACKAGE_sing-box=m
+          CONFIG_PACKAGE_chinadns-ng=m
+          CONFIG_PACKAGE_geoview=m
+          CONFIG_PACKAGE_v2ray-geoip=m
+          CONFIG_PACKAGE_v2ray-geosite=m
+          CONFIG_PACKAGE_dns2socks=m
+          CONFIG_PACKAGE_microsocks=m
+          CONFIG_PACKAGE_tcping=m
+          EOF
+          # Remove leading indentation from heredoc lines
+          sed -i 's/^          //' .config
+
+          # Preserve SDK's native package manager setting (USE_APK)
+          if [ -f config.buildinfo ]; then
+            echo "=== config.buildinfo USE_APK ==="
+            grep -E 'CONFIG_USE_APK' config.buildinfo || true
+          fi
+          if [ "$FMT" = "apk" ]; then
+            echo "CONFIG_USE_APK=y" >> .config
+          else
+            echo "# CONFIG_USE_APK is not set" >> .config
+          fi
+
+          make defconfig
+
+          if [ "$FMT" = "apk" ] && ! grep -qx 'CONFIG_USE_APK=y' .config; then
+            echo "::error::APK 构建未启用 CONFIG_USE_APK=y"
+            exit 1
+          fi
+          if [ "$FMT" = "ipk" ] && grep -qx 'CONFIG_USE_APK=y' .config; then
+            echo "::error::IPK 构建意外启用了 CONFIG_USE_APK=y"
+            exit 1
+          fi
+
+          echo "=== passwall/passwall2 resolved options ==="
+          grep -E '^#? ?CONFIG_PACKAGE_(luci-app-passwall2?_(INCLUDE_|Iptables_|Nftables_|Basic_Core_))' .config || true
+
+          MISSING=""
+          for p in luci-theme-vantage luci-app-store luci-lib-taskd luci-lib-xterm taskd \
+                   luci-app-passwall luci-app-passwall2 luci-app-openclash \
+                   luci-app-npc npc luci-app-usb-printer p910nd luci-app-ttyd ttyd \
+                   xray-core sing-box chinadns-ng geoview v2ray-geoip v2ray-geosite \
+                   dns2socks microsocks tcping; do
+            if ! grep -qE "^CONFIG_PACKAGE_${p}=(y|m)$" .config; then
+              MISSING="$MISSING $p"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::defconfig 后缺失目标包:$MISSING"
+            for p in $MISSING; do
+              grep -n -C 5 "config PACKAGE_${p}$" tmp/.config-package.in || true
+            done
+            exit 1
+          fi
+
+      - name: Compile Selected Packages (${{ matrix.format }})
+        run: |
+          set -euo pipefail
+          cd /workdir/sdk
+          # Only download/compile packages enabled in .config
+          TARGETS=(
+            package/custom/luci-theme-vantage
+            package/custom/luci-app-store
+            package/custom/luci-lib-taskd
+            package/custom/luci-lib-xterm
+            package/custom/taskd
+            package/custom/luci-app-passwall
+            package/custom/luci-app-passwall2
+            package/custom/luci-app-openclash
+            package/custom/luci-app-npc
+            package/feeds/luci/luci-app-usb-printer
+            package/feeds/luci/luci-app-ttyd
+            package/feeds/packages/p910nd
+            package/feeds/packages/ttyd
+            package/feeds/packages/nps
+            package/feeds/packages/xray-core
+            package/feeds/packages/sing-box
+            package/feeds/packages/chinadns-ng
+            package/feeds/packages/geoview
+            package/feeds/packages/v2ray-geodata
+            package/feeds/packages/dns2socks
+            package/feeds/packages/microsocks
+            package/feeds/packages/tcping
+          )
+          VALID_TARGETS=()
+          for t in "${TARGETS[@]}"; do
+            if [ -f "$t/Makefile" ]; then
+              VALID_TARGETS+=("${t}/compile")
+            else
+              echo "::warning::跳过不存在路径: $t"
+            fi
+          done
+          echo "编译目标数: ${#VALID_TARGETS[@]}"
+          printf '  %s\n' "${VALID_TARGETS[@]}"
+
+          if ! make -j"$(nproc)" "${VALID_TARGETS[@]}"; then
+            echo "::warning::并行编译失败，切换单线程 V=s 输出错误定位"
+            make -j1 V=s "${VALID_TARGETS[@]}" 2>&1 | tail -n 160
+            exit 1
+          fi
+
+      - name: Collect & Package Artifacts (${{ matrix.format }})
+        env:
+          FMT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          OUT="/workdir/out/${FMT}"
+          mkdir -p "$OUT/primary" "$OUT/deps"
+          cd /workdir/sdk
+
+          python3 - "$FMT" "$OUT" <<'PY_COLLECT'
+          import pathlib, re, shutil, sys, tarfile, hashlib
+
+          fmt, out_dir = sys.argv[1], pathlib.Path(sys.argv[2])
+          ext = f".{fmt}"
+          primary_names = {
+              "luci-theme-vantage", "luci-i18n-vantage-theme-zh-cn",
+              "luci-app-store", "luci-lib-taskd", "luci-lib-xterm", "taskd",
+              "luci-app-passwall", "luci-i18n-passwall-zh-cn",
+              "luci-app-passwall2", "luci-i18n-passwall2-zh-cn",
+              "luci-app-openclash",
+              "luci-app-npc", "luci-i18n-npc-zh-cn", "npc",
+              "luci-app-usb-printer", "luci-i18n-usb-printer-zh-cn", "p910nd",
+              "luci-app-ttyd", "luci-i18n-ttyd-zh-cn", "ttyd",
+              "xray-core", "sing-box", "chinadns-ng", "geoview",
+              "v2ray-geoip", "v2ray-geosite",
+              "dns2socks", "microsocks", "tcping",
+          }
+          skip_prefixes = ("kmod-", "kernel", "libc", "libgcc", "libpthread", "librt", "libstdcpp", "base-files")
+
+          def pkg_name_of(fname: str) -> str:
+              stem = fname[:-len(ext)]
+              if fmt == "ipk":
+                  return stem.split("_", 1)[0]
+              # OpenWrt APK naming: <name>-<ver>-r<rel>.apk or <name>-<ver>.apk
+              m = re.match(r"^([A-Za-z0-9.+_-]+?)-\d", stem)
+              return m.group(1) if m else stem
+
+          seen_primary = set()
+          manifest = []
+          for p in sorted(pathlib.Path("bin/packages").rglob(f"*{ext}")):
+              name = pkg_name_of(p.name)
+              if name.startswith(skip_prefixes):
+                  continue
+              if name in primary_names:
+                  shutil.copy2(p, out_dir / "primary" / p.name)
+                  seen_primary.add(name)
+                  manifest.append(f"primary\t{name}\t{p.name}\t{p.stat().st_size}")
+              else:
+                  shutil.copy2(p, out_dir / "deps" / p.name)
+                  manifest.append(f"deps\t{name}\t{p.name}\t{p.stat().st_size}")
+
+          (out_dir / f"MANIFEST-{fmt}.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
+          missing = sorted(primary_names - seen_primary)
+          print(f"[{fmt}] primary={len(seen_primary)} deps={len(list((out_dir / 'deps').glob(f'*{ext}')))}")
+          if missing:
+              print(f"[{fmt}] NOTE missing primary names (check exact pkg name): {missing}")
+
+          # Require core items exist
+          core_must = {"luci-theme-vantage", "luci-app-store", "luci-app-passwall", "luci-app-passwall2",
+                       "luci-app-openclash", "luci-app-npc", "npc", "luci-app-usb-printer", "p910nd",
+                       "luci-app-ttyd", "ttyd", "xray-core", "sing-box", "chinadns-ng", "geoview",
+                       "v2ray-geoip", "v2ray-geosite"}
+          core_miss = sorted(core_must - seen_primary)
+          if core_miss:
+              raise SystemExit(f"ERROR missing core {fmt} packages: {core_miss}")
+
+          # Build bundle tarball
+          bundle = out_dir / f"an758x-pkgs-{fmt}.tar.gz"
+          with tarfile.open(bundle, "w:gz") as tf:
+              for sub in ("primary", "deps"):
+                  for fp in sorted((out_dir / sub).glob(f"*{ext}")):
+                      tf.add(fp, arcname=f"{sub}/{fp.name}")
+              tf.add(out_dir / f"MANIFEST-{fmt}.txt", arcname=f"MANIFEST-{fmt}.txt")
+
+          sums = []
+          for fp in [bundle, out_dir / f"MANIFEST-{fmt}.txt"] + sorted((out_dir / "primary").glob(f"*{ext}")):
+              h = hashlib.sha256(fp.read_bytes()).hexdigest()
+              sums.append(f"{h}  {fp.name}")
+          (out_dir / f"SHA256SUMS-{fmt}.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+          PY_COLLECT
+          ls -lh "$OUT" "$OUT/primary"
+
+      - name: Upload Format Artifact (${{ matrix.format }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkgs-${{ matrix.format }}
+          path: /workdir/out/${{ matrix.format }}/**
+          retention-days: 7
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Stage & Publish Release (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_FP: ${{ needs.prepare.outputs.upstream_fp }}
+          UPSTREAM_SUMMARY: ${{ needs.prepare.outputs.upstream_summary }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          find artifacts -type f -name '*.tar.gz' -exec cp -f {} stage/ \;
+          find artifacts -type f -name 'MANIFEST-*.txt' -exec cp -f {} stage/ \;
+          find artifacts -type f \( -name '*.apk' -o -name '*.ipk' \) -path '*/primary/*' -exec cp -f {} stage/ \;
+          (cd stage && sha256sum * > SHA256SUMS.txt)
+          ls -lh stage
+
+          BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+          NOTES="$(printf 'Airoha AN7581 / AN7583 (aarch64_cortex-a53) 独立用户态插件包，同时提供 APK 与 IPK。\n\n- Updated: %s\n- Upstream: `%s`\n- [upstream-fingerprint: %s]\n' "$BUILD_TIME" "$UPSTREAM_SUMMARY" "$UPSTREAM_FP")"
+
+          if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Clean old assets so renamed versions don't pile up
+            OLD_ASSETS="$(gh release view latest --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' || true)"
+            for a in $OLD_ASSETS; do
+              gh release delete-asset latest "$a" --repo "$GITHUB_REPOSITORY" --yes || true
+            done
+            gh release edit latest --repo "$GITHUB_REPOSITORY" --notes "$NOTES" --title "Latest Detached Packages (APK & IPK)"
+          else
+            gh release create latest --repo "$GITHUB_REPOSITORY" --notes "$NOTES" --title "Latest Detached Packages (APK & IPK)" --latest
+          fi
+          gh release upload latest stage/* --repo "$GITHUB_REPOSITORY" --clobber
