@@ -297,7 +297,7 @@ jobs:
           chmod 0755 package/custom/luci-app-npc/root/etc/init.d/npc \
                      package/custom/luci-app-npc/root/etc/uci-defaults/luci-npc 2>/dev/null || true
 
-          # 7) Match PonWrt libffi workaround for python3 _ctypes
+          # 7) Match PonWrt libffi workaround for python3 _ctypes & disable sing-box libcronet/naive outbound
           if [ "$FMT" = "apk" ]; then
             mkdir -p package/custom/libffi
             curl -fsSL --retry 3 --max-time 60 \
@@ -306,6 +306,26 @@ jobs:
             PY3MK="feeds/packages/lang/python/python3/Makefile"
             if [ -f "$PY3MK" ] && ! grep -q 'PKG_BUILD_DEPENDS:=bluez libffi' "$PY3MK"; then
               sed -i 's|^PKG_BUILD_DEPENDS:=bluez|PKG_BUILD_DEPENDS:=bluez libffi|' "$PY3MK"
+            fi
+
+            SBMK="feeds/packages/net/sing-box/Makefile"
+            if [ -f "$SBMK" ]; then
+              python3 - "$SBMK" <<'PY_SB_NOCRONET'
+          from pathlib import Path
+          import re, sys
+          p = Path(sys.argv[1])
+          s = p.read_text(encoding="utf-8")
+          pat = r'(config SING_BOX_BUILD_NAIVE_OUTBOUND\s*\n\s*)def_bool y'
+          if re.search(pat, s):
+              s2, n = re.subn(pat, r'\1bool "Build with NaiveProxy outbound support"', s, count=1)
+              assert n == 1, "Failed to patch SING_BOX_BUILD_NAIVE_OUTBOUND"
+              p.write_text(s2, encoding="utf-8")
+              print("Patched sing-box: SING_BOX_BUILD_NAIVE_OUTBOUND def_bool y -> bool (default n)")
+          elif 'config SING_BOX_BUILD_NAIVE_OUTBOUND' in s:
+              print("sing-box SING_BOX_BUILD_NAIVE_OUTBOUND already configurable")
+          else:
+              print("sing-box has no SING_BOX_BUILD_NAIVE_OUTBOUND option")
+          PY_SB_NOCRONET
             fi
           fi
 
@@ -351,6 +371,7 @@ jobs:
           # CONFIG_TARGET_IMAGES_GZIP is not set
           CONFIG_SIGNED_PACKAGES=n
           # CONFIG_RUBY_ENABLE_YJIT is not set
+          CONFIG_LUCI_LANG_zh_Hans=y
           CONFIG_PACKAGE_xz-utils=y
           CONFIG_PACKAGE_xz=m
           CONFIG_PACKAGE_luci-theme-vantage=m
@@ -404,6 +425,8 @@ jobs:
           CONFIG_PACKAGE_ttyd=m
           CONFIG_PACKAGE_xray-core=m
           CONFIG_PACKAGE_sing-box=m
+          # CONFIG_SING_BOX_BUILD_NAIVE_OUTBOUND is not set
+          # CONFIG_SING_BOX_TINY_BUILD_NAIVE_OUTBOUND is not set
           CONFIG_PACKAGE_chinadns-ng=m
           CONFIG_PACKAGE_geoview=m
           CONFIG_PACKAGE_v2ray-geoip=m
@@ -429,13 +452,28 @@ jobs:
             exit 1
           fi
 
-          echo "=== passwall/passwall2 resolved options ==="
+          echo "=== passwall/passwall2/sing-box/i18n resolved options ==="
           grep -E '^#? ?CONFIG_PACKAGE_(luci-app-passwall2?_(INCLUDE_|Iptables_|Nftables_|Basic_Core_))' .config || true
+          grep -E '^#? ?CONFIG_(LUCI_LANG_zh_Hans|PACKAGE_luci-i18n-.*-zh-cn|SING_BOX_.*NAIVE_OUTBOUND|PACKAGE_libcronet)' .config || true
+
+          if grep -qE '^CONFIG_SING_BOX_(TINY_)?BUILD_NAIVE_OUTBOUND=y$' .config; then
+            echo "::error::sing-box NaiveProxy outbound 仍为 y，会拉起 libcronet"
+            exit 1
+          fi
+          if grep -qE '^CONFIG_PACKAGE_libcronet=(y|m)$' .config; then
+            echo "::error::libcronet 仍被选中，请排查依赖"
+            exit 1
+          fi
 
           MISSING=""
-          for p in luci-theme-vantage luci-app-store luci-lib-taskd luci-lib-xterm taskd \
-                   luci-app-passwall luci-app-passwall2 luci-app-openclash \
-                   luci-app-npc npc luci-app-usb-printer p910nd luci-app-ttyd ttyd \
+          for p in luci-theme-vantage luci-i18n-vantage-theme-zh-cn \
+                   luci-app-store luci-lib-taskd luci-lib-xterm taskd \
+                   luci-app-passwall luci-i18n-passwall-zh-cn \
+                   luci-app-passwall2 luci-i18n-passwall2-zh-cn \
+                   luci-app-openclash \
+                   luci-app-npc luci-i18n-npc-zh-cn npc \
+                   luci-app-usb-printer luci-i18n-usb-printer-zh-cn p910nd \
+                   luci-app-ttyd luci-i18n-ttyd-zh-cn ttyd \
                    xray-core sing-box chinadns-ng geoview v2ray-geoip v2ray-geosite \
                    dns2socks microsocks tcping; do
             if ! grep -qE "^CONFIG_PACKAGE_${p}=(y|m)$" .config; then
@@ -641,9 +679,13 @@ jobs:
           if missing:
               print(f"[{fmt}] NOTE missing primary names: {missing}")
 
-          core_must = {"luci-theme-vantage", "luci-app-store", "luci-app-passwall", "luci-app-passwall2",
-                       "luci-app-openclash", "luci-app-npc", "npc", "luci-app-usb-printer", "p910nd",
-                       "luci-app-ttyd", "ttyd", "xray-core", "sing-box", "chinadns-ng", "geoview",
+          core_must = {"luci-theme-vantage", "luci-i18n-vantage-theme-zh-cn",
+                       "luci-app-store", "luci-app-passwall", "luci-i18n-passwall-zh-cn",
+                       "luci-app-passwall2", "luci-i18n-passwall2-zh-cn",
+                       "luci-app-openclash", "luci-app-npc", "luci-i18n-npc-zh-cn", "npc",
+                       "luci-app-usb-printer", "luci-i18n-usb-printer-zh-cn", "p910nd",
+                       "luci-app-ttyd", "luci-i18n-ttyd-zh-cn", "ttyd",
+                       "xray-core", "sing-box", "chinadns-ng", "geoview",
                        "v2ray-geoip", "v2ray-geosite"}
           core_miss = sorted(core_must - seen_primary)
           if core_miss:
